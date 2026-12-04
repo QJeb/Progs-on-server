@@ -70,6 +70,11 @@ const MEMO_IMAGE_TYPES = new Map([
 // generated name, so the stored URL only has to stay inside that directory.
 const MEMO_IMAGE_URL_PATTERN =
   /^\/envelopes\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.(?:jpg|png|webp|gif)$/i;
+// 价格标尺：一个价位可以对应好几件事，卡片显示 primary 那件，点开看全部
+const PRICE_RULER_MAX_ITEMS = 200;
+const PRICE_RULER_TITLE_MAX = 40;
+const PRICE_RULER_IMAGE_MAX = 400;
+const PRICE_RULER_AMOUNT_MAX = 1e12;
 const SESSION_COOKIE = "star_bottle_owner";
 const SITE_SESSION_COOKIE = "star_bottle_access";
 const PORTAL_VISITOR_COOKIE = "myuan_portal_visitor";
@@ -698,6 +703,95 @@ function normalizeEnvelopesDocument(raw) {
   };
 }
 
+function emptyPriceRulerDocument() {
+  return { version: 1, updatedAt: new Date().toISOString(), items: [] };
+}
+
+// 图片字段既可放站内路径（/price-ruler/img/x.jpg），也可放 emoji；其它一律清掉尖括号引号
+function normalizePriceRulerImage(value) {
+  if (typeof value !== "string") return "";
+  const raw = value.trim().slice(0, PRICE_RULER_IMAGE_MAX);
+  if (!raw) return "";
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith("/")) return raw;
+  if (/^[\w\u4e00-\u9fa5./-]+$/.test(raw)) return raw;
+  return raw.replace(/[<>&"']/g, "").slice(0, 8);
+}
+
+function normalizePriceRulerDocument(raw) {
+  const source = plainObject(raw) && Array.isArray(raw.items) ? raw.items : [];
+  const items = [];
+  const ids = new Set();
+  for (const entry of source) {
+    if (items.length >= PRICE_RULER_MAX_ITEMS) break;
+    if (!plainObject(entry)) continue;
+    const title = typeof entry.title === "string" ? entry.title.trim().slice(0, PRICE_RULER_TITLE_MAX) : "";
+    if (!title) continue;
+    let amount = null;
+    if (entry.amount !== null && entry.amount !== undefined && entry.amount !== "") {
+      const num = Number(entry.amount);
+      if (Number.isFinite(num) && num >= 0) {
+        amount = Math.min(PRICE_RULER_AMOUNT_MAX, Math.round(num));
+      }
+    }
+    let id = String(entry.id || "");
+    if (!/^[A-Za-z0-9_-]{4,40}$/.test(id) || ids.has(id)) {
+      id = `pr_${crypto.randomBytes(8).toString("hex")}`;
+    }
+    ids.add(id);
+    items.push({
+      id,
+      amount,
+      title,
+      image: normalizePriceRulerImage(entry.image),
+      primary: entry.primary === true,   // 先记下"想当主显示"，同一价位再统一裁决
+    });
+  }
+
+  // 每个价位只留一个 primary：优先用标了 primary 的那条，否则用第一条
+  const chosen = new Map();
+  for (const item of items) {
+    if (!item.primary) continue;
+    const key = item.amount === null ? "priceless" : String(item.amount);
+    if (!chosen.has(key)) chosen.set(key, item.id);
+  }
+  const firstOf = new Map();
+  for (const item of items) {
+    const key = item.amount === null ? "priceless" : String(item.amount);
+    if (!firstOf.has(key)) firstOf.set(key, item.id);
+  }
+  for (const item of items) {
+    const key = item.amount === null ? "priceless" : String(item.amount);
+    item.primary = item.id === (chosen.get(key) || firstOf.get(key));
+  }
+
+  // 按价格从小到大，"无价"排最后；同价保持录入顺序
+  const ordered = items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      if (a.item.amount === null && b.item.amount === null) return a.index - b.index;
+      if (a.item.amount === null) return 1;
+      if (b.item.amount === null) return -1;
+      return a.item.amount - b.item.amount || a.index - b.index;
+    })
+    .map(({ item }) => item);
+
+  return {
+    version: plainObject(raw) && Number.isSafeInteger(raw.version) && raw.version > 0 ? raw.version : 1,
+    updatedAt: plainObject(raw) && typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+    items: ordered,
+  };
+}
+
+function readPriceRuler(priceRulerFile) {
+  try {
+    return normalizePriceRulerDocument(JSON.parse(fs.readFileSync(priceRulerFile, "utf8")));
+  } catch (error) {
+    if (error.code === "ENOENT") return emptyPriceRulerDocument();
+    throw error;
+  }
+}
+
 function readEnvelopes(envelopesFile) {
   try {
     return normalizeEnvelopesDocument(JSON.parse(fs.readFileSync(envelopesFile, "utf8")));
@@ -1156,6 +1250,8 @@ function createStarBottleServer(options = {}) {
   const wrongBubblesFile = path.join(dataDir, "wrong-bubbles.json");
   const envelopesFile = path.join(dataDir, "envelopes.json");
   const envelopeUploadsDir = path.join(realPublicDir, "envelopes", "uploads");
+  const priceRulerFile = path.join(dataDir, "price-ruler.json");
+  const priceRulerUploadsDir = path.join(realPublicDir, "price-ruler", "uploads");
   const portalSettingsFile = path.join(dataDir, "portal-settings.json");
   const portalActivityFile = path.join(dataDir, "portal-activity.json");
   let settings = readSettings(settingsFile, options.ownerPassword, options);
@@ -1178,6 +1274,7 @@ function createStarBottleServer(options = {}) {
     path.join(realPublicDir, "wrong", "phrases.txt"),
   );
   let envelopesDocument = readEnvelopes(envelopesFile);
+  let priceRulerDocument = readPriceRuler(priceRulerFile);
   let portalSettingsDocument = readPortalSettings(portalSettingsFile, registeredFeatureIds);
   let portalActivityDocument = readPortalActivity(portalActivityFile, registeredFeaturePathsById);
   let watcher = null;
@@ -1419,6 +1516,17 @@ function createStarBottleServer(options = {}) {
       "信封记录",
     );
     envelopesDocument = persisted;
+    return persisted;
+  }
+
+  function savePriceRuler(nextDocument) {
+    const persisted = writeJsonFileSafely(
+      priceRulerFile,
+      nextDocument,
+      normalizePriceRulerDocument,
+      "价格标尺",
+    );
+    priceRulerDocument = persisted;
     return persisted;
   }
 
@@ -2275,6 +2383,103 @@ function createStarBottleServer(options = {}) {
       return true;
     }
     if (wrongPhrasesPath) {
+      writeJson(response, 405, { ok: false, error: "GET or PUT is required" }, {
+        Allow: "GET, HEAD, PUT, OPTIONS",
+      });
+      return true;
+    }
+
+    /* ---------------- 价格标尺：价位列表读写 + 图片上传 ---------------- */
+    const priceRulerEnabled = enabledFeatureIds.has("price-ruler");
+    const priceRulerPath = priceRulerEnabled &&
+      (pathname === "/api/price-ruler" || pathname === "/api/price-ruler/");
+    const priceRulerImagePath = priceRulerEnabled &&
+      (pathname === "/api/price-ruler/image" || pathname === "/api/price-ruler/image/");
+    const priceRulerSnapshot = (document) => ({
+      ok: true,
+      version: document.version,
+      updatedAt: document.updatedAt,
+      items: document.items,
+    });
+
+    if (priceRulerImagePath) {
+      if (request.method === "OPTIONS") {
+        writeJson(response, 200, { ok: true }, {
+          Allow: "POST, OPTIONS",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        });
+        return true;
+      }
+      if (request.method !== "POST") {
+        writeJson(response, 405, { ok: false, error: "POST is required" }, { Allow: "POST, OPTIONS" });
+        return true;
+      }
+      const rawType = String(request.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const extension = MEMO_IMAGE_TYPES.get(rawType);
+      try {
+        if (!extension) throw requestError("只支持 JPG、PNG、WebP 或 GIF 图片");
+        const bytes = await readRawBody(request, MEMO_IMAGE_MAX_BYTES);
+        if (!imageSignatureMatches(extension, bytes)) throw requestError("这个文件不像是图片");
+        await fs.promises.mkdir(priceRulerUploadsDir, { recursive: true });
+        const fileName =
+          `${Date.now().toString(36)}-${crypto.randomBytes(7).toString("hex")}.${extension}`;
+        await fs.promises.writeFile(path.join(priceRulerUploadsDir, fileName), bytes);
+        writeJson(response, 201, { ok: true, url: `/price-ruler/uploads/${fileName}` });
+      } catch (error) {
+        writeJson(response, error.statusCode || 400, {
+          ok: false,
+          error: error.message || "图片保存失败",
+        });
+      }
+      return true;
+    }
+
+    if (priceRulerPath && request.method === "OPTIONS") {
+      writeJson(response, 200, { ok: true }, {
+        Allow: "GET, HEAD, PUT, OPTIONS",
+        "Access-Control-Allow-Methods": "GET, HEAD, PUT, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+      });
+      return true;
+    }
+    if (priceRulerPath && (request.method === "GET" || request.method === "HEAD")) {
+      writeJson(response, 200, priceRulerSnapshot(priceRulerDocument), {
+        Allow: "GET, HEAD, PUT, OPTIONS",
+      });
+      return true;
+    }
+    if (priceRulerPath && request.method === "PUT") {
+      try {
+        const body = await readJsonBody(request);
+        if (!plainObject(body)) throw requestError("内容格式不正确");
+        assertOnlyKeys(body, new Set(["items"]), "价格标尺");
+        if (!Array.isArray(body.items)) throw requestError("items 必须是数组");
+        if (body.items.length > PRICE_RULER_MAX_ITEMS) {
+          throw requestError(`最多 ${PRICE_RULER_MAX_ITEMS} 件事`);
+        }
+        const items = normalizePriceRulerDocument({ items: body.items }).items;
+        if (items.length === 0) throw requestError("至少留一件事");
+        const persisted = savePriceRuler({
+          version: Number.isSafeInteger(priceRulerDocument.version) && priceRulerDocument.version > 0
+            ? priceRulerDocument.version + 1
+            : 2,
+          updatedAt: new Date().toISOString(),
+          items,
+        });
+        writeJson(response, 200, priceRulerSnapshot(persisted), {
+          Allow: "GET, HEAD, PUT, OPTIONS",
+        });
+      } catch (error) {
+        writeJson(response, error.statusCode || 400, {
+          ok: false,
+          error: error.message || "价格标尺保存失败",
+          code: error.storageCode,
+        });
+      }
+      return true;
+    }
+    if (priceRulerPath) {
       writeJson(response, 405, { ok: false, error: "GET or PUT is required" }, {
         Allow: "GET, HEAD, PUT, OPTIONS",
       });

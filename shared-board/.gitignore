@@ -12,5 +12,7 @@ OWNER-ACCESS.txt
 node_modules/
 # 信封记录上传的图片：只留在服务器上，不进仓库。
 public/envelopes/uploads/
+# 价格标尺里上传的照片：同样只留服务器。
+public/price-ruler/uploads/
 # npm creates this on the server; dependencies are declared in package.json.
 /package-lock.json
